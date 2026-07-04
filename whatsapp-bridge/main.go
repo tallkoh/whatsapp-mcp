@@ -84,6 +84,22 @@ func NewMessageStore() (*MessageStore, error) {
 			PRIMARY KEY (id, chat_jid),
 			FOREIGN KEY (chat_jid) REFERENCES chats(jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS polls (
+			id TEXT PRIMARY KEY,
+			chat_jid TEXT,
+			question TEXT,
+			options TEXT,
+			created_at TIMESTAMP
+		);
+
+		CREATE TABLE IF NOT EXISTS poll_votes (
+			poll_id TEXT,
+			voter TEXT,
+			selected TEXT,
+			timestamp TIMESTAMP,
+			PRIMARY KEY (poll_id, voter)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -172,6 +188,81 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 	return chats, nil
 }
 
+// PollVote is a single voter's decrypted selection on a poll.
+type PollVote struct {
+	Voter     string    `json:"voter"`
+	Selected  []string  `json:"selected"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// StorePoll records a poll we sent so incoming votes can be mapped back to
+// option names. options is stored as a JSON array.
+func (store *MessageStore) StorePoll(id, chatJID, question string, options []string, createdAt time.Time) error {
+	optionsJSON, err := json.Marshal(options)
+	if err != nil {
+		return err
+	}
+	_, err = store.db.Exec(
+		"INSERT OR REPLACE INTO polls (id, chat_jid, question, options, created_at) VALUES (?, ?, ?, ?, ?)",
+		id, chatJID, question, string(optionsJSON), createdAt,
+	)
+	return err
+}
+
+// GetPoll returns the question and option list for a poll we sent.
+func (store *MessageStore) GetPoll(id string) (chatJID, question string, options []string, err error) {
+	var optionsJSON string
+	err = store.db.QueryRow(
+		"SELECT chat_jid, question, options FROM polls WHERE id = ?", id,
+	).Scan(&chatJID, &question, &optionsJSON)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if err = json.Unmarshal([]byte(optionsJSON), &options); err != nil {
+		return "", "", nil, err
+	}
+	return chatJID, question, options, nil
+}
+
+// StorePollVote upserts a voter's selection (a re-vote replaces the prior one).
+func (store *MessageStore) StorePollVote(pollID, voter string, selected []string, ts time.Time) error {
+	selectedJSON, err := json.Marshal(selected)
+	if err != nil {
+		return err
+	}
+	_, err = store.db.Exec(
+		"INSERT OR REPLACE INTO poll_votes (poll_id, voter, selected, timestamp) VALUES (?, ?, ?, ?)",
+		pollID, voter, string(selectedJSON), ts,
+	)
+	return err
+}
+
+// GetPollVotes returns every recorded vote for a poll.
+func (store *MessageStore) GetPollVotes(pollID string) ([]PollVote, error) {
+	rows, err := store.db.Query(
+		"SELECT voter, selected, timestamp FROM poll_votes WHERE poll_id = ? ORDER BY timestamp",
+		pollID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var votes []PollVote
+	for rows.Next() {
+		var v PollVote
+		var selectedJSON string
+		if err := rows.Scan(&v.Voter, &selectedJSON, &v.Timestamp); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(selectedJSON), &v.Selected); err != nil {
+			return nil, err
+		}
+		votes = append(votes, v)
+	}
+	return votes, nil
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
@@ -200,6 +291,75 @@ type SendMessageRequest struct {
 	Recipient string `json:"recipient"`
 	Message   string `json:"message"`
 	MediaPath string `json:"media_path,omitempty"`
+	// Poll fields. When PollOptions is non-empty, a poll is sent instead of a
+	// text/media message. PollName is the question shown above the options.
+	// PollSelectableCount is how many options a voter may pick (defaults to 1).
+	PollName            string   `json:"poll_name,omitempty"`
+	PollOptions         []string `json:"poll_options,omitempty"`
+	PollSelectableCount int      `json:"poll_selectable_count,omitempty"`
+}
+
+// parseRecipientJID turns a recipient string into a JID. A string containing
+// "@" is treated as a full JID (e.g. a "...@g.us" group); otherwise it's a bare
+// phone number for a personal chat.
+func parseRecipientJID(recipient string) (types.JID, error) {
+	if strings.Contains(recipient, "@") {
+		return types.ParseJID(recipient)
+	}
+	return types.JID{
+		User:   recipient,
+		Server: "s.whatsapp.net", // For personal chats
+	}, nil
+}
+
+// Function to send a WhatsApp poll
+func sendWhatsAppPoll(client *whatsmeow.Client, messageStore *MessageStore, recipient string, name string, options []string, selectableCount int) (bool, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
+	}
+
+	if name == "" {
+		return false, "Poll name (question) is required"
+	}
+	if len(options) < 2 {
+		return false, "A poll needs at least 2 options"
+	}
+	if selectableCount <= 0 {
+		selectableCount = 1
+	}
+
+	recipientJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err)
+	}
+
+	msg := client.BuildPollCreation(name, options, selectableCount)
+	// Capture the per-poll secret before sending; we need it stored so incoming
+	// votes can be decrypted later (whatsmeow only auto-stores secrets for
+	// messages it receives, not ones we send).
+	pollSecret := msg.GetMessageContextInfo().GetMessageSecret()
+
+	ctx := context.Background()
+	resp, err := client.SendMessage(ctx, recipientJID, msg)
+	if err != nil {
+		return false, fmt.Sprintf("Error sending poll: %v", err)
+	}
+
+	// Persist the poll secret keyed the same way DecryptPollVote will look it up
+	// (chat, our own non-AD JID, poll message ID).
+	if client.Store.ID != nil && len(pollSecret) > 0 {
+		ownJID := client.Store.ID.ToNonAD()
+		if err := client.Store.MsgSecrets.PutMessageSecret(ctx, recipientJID, ownJID, resp.ID, pollSecret); err != nil {
+			fmt.Printf("Warning: failed to store poll secret for %s: %v\n", resp.ID, err)
+		}
+	}
+
+	// Persist poll question + options so votes can be mapped to option names.
+	if err := messageStore.StorePoll(resp.ID, recipientJID.String(), name, options, resp.Timestamp); err != nil {
+		fmt.Printf("Warning: failed to store poll metadata for %s: %v\n", resp.ID, err)
+	}
+
+	return true, fmt.Sprintf("Poll sent to %s (id %s)", recipient, resp.ID)
 }
 
 // Function to send a WhatsApp message
@@ -209,24 +369,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return false, fmt.Sprintf("Error parsing JID: %v", err)
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	recipientJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err)
 	}
 
 	msg := &waProto.Message{}
@@ -409,7 +554,57 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 }
 
 // Handle regular incoming messages with media support
+// handlePollVote decrypts an incoming poll vote, maps the selected option
+// hashes back to option names using the stored poll, and records the vote.
+func handlePollVote(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+	pollUpdate := msg.Message.GetPollUpdateMessage()
+	pollID := pollUpdate.GetPollCreationMessageKey().GetID()
+	if pollID == "" {
+		return
+	}
+
+	// Look up the poll we sent so we can translate option hashes to names.
+	_, question, options, err := messageStore.GetPoll(pollID)
+	if err != nil {
+		logger.Warnf("Got a vote for unknown poll %s (not sent from this bridge?): %v", pollID, err)
+		return
+	}
+
+	vote, err := client.DecryptPollVote(context.Background(), msg)
+	if err != nil {
+		logger.Warnf("Failed to decrypt poll vote for %s: %v", pollID, err)
+		return
+	}
+
+	// Map each selected hash back to its option name.
+	optionHashes := whatsmeow.HashPollOptions(options)
+	var selected []string
+	for _, sel := range vote.GetSelectedOptions() {
+		for i, h := range optionHashes {
+			if bytes.Equal(sel, h) {
+				selected = append(selected, options[i])
+				break
+			}
+		}
+	}
+
+	voter := msg.Info.Sender.ToNonAD().String()
+	if err := messageStore.StorePollVote(pollID, voter, selected, msg.Info.Timestamp); err != nil {
+		logger.Warnf("Failed to store poll vote for %s: %v", pollID, err)
+		return
+	}
+
+	timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
+	fmt.Printf("[%s] 🗳  %s voted on %q: %v\n", timestamp, msg.Info.Sender.User, question, selected)
+}
+
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
+	// Poll votes arrive as PollUpdateMessages — handle and record them separately.
+	if msg.Message.GetPollUpdateMessage() != nil {
+		handlePollVote(client, messageStore, msg, logger)
+		return
+	}
+
 	// Save message to database
 	chatJID := msg.Info.Chat.String()
 	sender := msg.Info.Sender.User
@@ -474,6 +669,21 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 type DownloadMediaRequest struct {
 	MessageID string `json:"message_id"`
 	ChatJID   string `json:"chat_jid"`
+}
+
+// PollResultsRequest represents the request body for the poll results API
+type PollResultsRequest struct {
+	PollID string `json:"poll_id"`
+}
+
+// PollResultsResponse represents the tallied results of a poll
+type PollResultsResponse struct {
+	Success  bool           `json:"success"`
+	Message  string         `json:"message,omitempty"`
+	PollID   string         `json:"poll_id,omitempty"`
+	Question string         `json:"question,omitempty"`
+	Tally    map[string]int `json:"tally,omitempty"`
+	Votes    []PollVote     `json:"votes,omitempty"`
 }
 
 // DownloadMediaResponse represents the response for the download media API
@@ -641,7 +851,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Download the media using whatsmeow client
-	mediaData, err := client.Download(downloader)
+	mediaData, err := client.Download(context.Background(), downloader)
 	if err != nil {
 		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
 	}
@@ -698,15 +908,21 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		if req.Message == "" && req.MediaPath == "" {
-			http.Error(w, "Message or media path is required", http.StatusBadRequest)
+		if req.Message == "" && req.MediaPath == "" && len(req.PollOptions) == 0 {
+			http.Error(w, "Message, media path, or poll options are required", http.StatusBadRequest)
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
-
-		// Send the message
-		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		// Send the message (or poll, if poll options were provided)
+		var success bool
+		var message string
+		if len(req.PollOptions) > 0 {
+			fmt.Println("Received request to send poll", req.PollName, req.PollOptions)
+			success, message = sendWhatsAppPoll(client, messageStore, req.Recipient, req.PollName, req.PollOptions, req.PollSelectableCount)
+		} else {
+			fmt.Println("Received request to send message", req.Message, req.MediaPath)
+			success, message = sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+		}
 		fmt.Println("Message sent", success, message)
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -774,6 +990,65 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		})
 	})
 
+	// Handler for reading poll results
+	http.HandleFunc("/api/poll-results", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req PollResultsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.PollID == "" {
+			http.Error(w, "poll_id is required", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		_, question, options, err := messageStore.GetPoll(req.PollID)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(PollResultsResponse{
+				Success: false,
+				Message: fmt.Sprintf("No poll found with id %s (was it sent from this bridge?)", req.PollID),
+			})
+			return
+		}
+
+		votes, err := messageStore.GetPollVotes(req.PollID)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(PollResultsResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to read votes: %v", err),
+			})
+			return
+		}
+
+		// Tally, seeding every option at 0 so unchosen options still appear.
+		tally := make(map[string]int, len(options))
+		for _, opt := range options {
+			tally[opt] = 0
+		}
+		for _, v := range votes {
+			for _, sel := range v.Selected {
+				tally[sel]++
+			}
+		}
+
+		json.NewEncoder(w).Encode(PollResultsResponse{
+			Success:  true,
+			PollID:   req.PollID,
+			Question: question,
+			Tally:    tally,
+			Votes:    votes,
+		})
+	})
+
 	// Start the server
 	serverAddr := fmt.Sprintf(":%d", port)
 	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
@@ -800,14 +1075,14 @@ func main() {
 		return
 	}
 
-	container, err := sqlstore.New("sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
+	container, err := sqlstore.New(context.Background(), "sqlite3", "file:store/whatsapp.db?_foreign_keys=on", dbLog)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return
 	}
 
 	// Get device store - This contains session information
-	deviceStore, err := container.GetFirstDevice()
+	deviceStore, err := container.GetFirstDevice(context.Background())
 	if err != nil {
 		if err == sql.ErrNoRows {
 			// No device exists, create one
@@ -973,7 +1248,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 
 		// If we didn't get a name, try group info
 		if name == "" {
-			groupInfo, err := client.GetGroupInfo(jid)
+			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -988,7 +1263,7 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		logger.Infof("Getting name for contact: %s", chatJID)
 
 		// Just use contact info (full name)
-		contact, err := client.Store.Contacts.GetContact(jid)
+		contact, err := client.Store.Contacts.GetContact(context.Background(), jid)
 		if err == nil && contact.FullName != "" {
 			name = contact.FullName
 		} else if sender != "" {
