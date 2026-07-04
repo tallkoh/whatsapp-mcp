@@ -100,6 +100,15 @@ func NewMessageStore() (*MessageStore, error) {
 			timestamp TIMESTAMP,
 			PRIMARY KEY (poll_id, voter)
 		);
+
+		CREATE TABLE IF NOT EXISTS reactions (
+			target_id TEXT,
+			chat_jid TEXT,
+			reactor TEXT,
+			emoji TEXT,
+			timestamp TIMESTAMP,
+			PRIMARY KEY (target_id, reactor)
+		);
 	`)
 	if err != nil {
 		db.Close()
@@ -263,6 +272,66 @@ func (store *MessageStore) GetPollVotes(pollID string) ([]PollVote, error) {
 	return votes, nil
 }
 
+// GetMessageInfo returns the stored sender and direction of a message, used to
+// resolve the author when reacting to it.
+func (store *MessageStore) GetMessageInfo(id, chatJID string) (sender string, isFromMe bool, found bool, err error) {
+	err = store.db.QueryRow(
+		"SELECT sender, is_from_me FROM messages WHERE id = ? AND chat_jid = ?", id, chatJID,
+	).Scan(&sender, &isFromMe)
+	if err == sql.ErrNoRows {
+		return "", false, false, nil
+	}
+	if err != nil {
+		return "", false, false, err
+	}
+	return sender, isFromMe, true, nil
+}
+
+// Reaction is a single reactor's emoji on a message.
+type Reaction struct {
+	Reactor   string    `json:"reactor"`
+	Emoji     string    `json:"emoji"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// StoreReaction upserts a reaction. An empty emoji means the reactor removed
+// their reaction, so the row is deleted.
+func (store *MessageStore) StoreReaction(targetID, chatJID, reactor, emoji string, ts time.Time) error {
+	if emoji == "" {
+		_, err := store.db.Exec(
+			"DELETE FROM reactions WHERE target_id = ? AND reactor = ?", targetID, reactor,
+		)
+		return err
+	}
+	_, err := store.db.Exec(
+		"INSERT OR REPLACE INTO reactions (target_id, chat_jid, reactor, emoji, timestamp) VALUES (?, ?, ?, ?, ?)",
+		targetID, chatJID, reactor, emoji, ts,
+	)
+	return err
+}
+
+// GetReactions returns every current reaction on a message.
+func (store *MessageStore) GetReactions(targetID string) ([]Reaction, error) {
+	rows, err := store.db.Query(
+		"SELECT reactor, emoji, timestamp FROM reactions WHERE target_id = ? ORDER BY timestamp",
+		targetID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var reactions []Reaction
+	for rows.Next() {
+		var r Reaction
+		if err := rows.Scan(&r.Reactor, &r.Emoji, &r.Timestamp); err != nil {
+			return nil, err
+		}
+		reactions = append(reactions, r)
+	}
+	return reactions, nil
+}
+
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
 	if msg == nil {
@@ -297,6 +366,14 @@ type SendMessageRequest struct {
 	PollName            string   `json:"poll_name,omitempty"`
 	PollOptions         []string `json:"poll_options,omitempty"`
 	PollSelectableCount int      `json:"poll_selectable_count,omitempty"`
+	// Reaction fields. When ReactTo (a target message ID) is set, a reaction is
+	// sent instead of a text/media/poll message. Reaction is the emoji ("" removes
+	// a previous reaction). ReactSender / ReactFromMe help identify the author of
+	// the target message; if both are unset it's resolved from the message store.
+	ReactTo     string `json:"react_to,omitempty"`
+	Reaction    string `json:"reaction,omitempty"`
+	ReactSender string `json:"react_sender,omitempty"`
+	ReactFromMe bool   `json:"react_from_me,omitempty"`
 }
 
 // parseRecipientJID turns a recipient string into a JID. A string containing
@@ -360,6 +437,62 @@ func sendWhatsAppPoll(client *whatsmeow.Client, messageStore *MessageStore, reci
 	}
 
 	return true, fmt.Sprintf("Poll sent to %s (id %s)", recipient, resp.ID)
+}
+
+// Function to react to a WhatsApp message. emoji is the reaction (e.g. "👍"); an
+// empty emoji removes a previously sent reaction. targetID is the message being
+// reacted to. senderOverride/fromMe help identify the author of that message
+// (needed to build the reaction key); when both are unset the author is looked
+// up from the message store, falling back to the chat itself for DMs.
+func sendWhatsAppReaction(client *whatsmeow.Client, messageStore *MessageStore, recipient, targetID, emoji, senderOverride string, fromMe bool) (bool, string) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp"
+	}
+	if targetID == "" {
+		return false, "react_to (target message id) is required"
+	}
+
+	chatJID, err := parseRecipientJID(recipient)
+	if err != nil {
+		return false, fmt.Sprintf("Error parsing JID: %v", err)
+	}
+
+	// Resolve the author of the message being reacted to.
+	var senderJID types.JID
+	switch {
+	case senderOverride != "":
+		senderJID, err = types.ParseJID(senderOverride)
+		if err != nil {
+			return false, fmt.Sprintf("Error parsing react_sender JID: %v", err)
+		}
+	case fromMe:
+		senderJID = types.EmptyJID // our own message; BuildMessageKey sets fromMe
+	default:
+		storedSender, isFromMe, found, _ := messageStore.GetMessageInfo(targetID, chatJID.String())
+		switch {
+		case found && isFromMe:
+			senderJID = types.EmptyJID
+		case found && chatJID.Server != types.DefaultUserServer && chatJID.Server != types.HiddenUserServer:
+			// Group message: reconstruct the participant JID from the stored user.
+			senderJID = types.JID{User: storedSender, Server: types.DefaultUserServer}
+		case chatJID.Server == types.DefaultUserServer || chatJID.Server == types.HiddenUserServer:
+			// DM: the message author is the other party (the chat itself).
+			senderJID = chatJID
+		default:
+			return false, "could not resolve the message author; pass react_sender (full JID) or react_from_me"
+		}
+	}
+
+	msg := client.BuildReaction(chatJID, senderJID, targetID, emoji)
+	if _, err = client.SendMessage(context.Background(), chatJID, msg); err != nil {
+		return false, fmt.Sprintf("Error sending reaction: %v", err)
+	}
+
+	action := "Reacted"
+	if emoji == "" {
+		action = "Removed reaction"
+	}
+	return true, fmt.Sprintf("%s on message %s in %s", action, targetID, recipient)
 }
 
 // Function to send a WhatsApp message
@@ -598,10 +731,40 @@ func handlePollVote(client *whatsmeow.Client, messageStore *MessageStore, msg *e
 	fmt.Printf("[%s] 🗳  %s voted on %q: %v\n", timestamp, msg.Info.Sender.User, question, selected)
 }
 
+// handleReaction records an incoming reaction against its target message. An
+// empty reaction text means the reactor removed their reaction.
+func handleReaction(messageStore *MessageStore, msg *events.Message, react *waProto.ReactionMessage, logger waLog.Logger) {
+	targetID := react.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+	chatJID := msg.Info.Chat.String()
+	reactor := msg.Info.Sender.ToNonAD().String()
+	emoji := react.GetText()
+
+	if err := messageStore.StoreReaction(targetID, chatJID, reactor, emoji, msg.Info.Timestamp); err != nil {
+		logger.Warnf("Failed to store reaction on %s: %v", targetID, err)
+		return
+	}
+
+	timestamp := msg.Info.Timestamp.Format("2006-01-02 15:04:05")
+	if emoji == "" {
+		fmt.Printf("[%s] 😶 %s removed their reaction on %s\n", timestamp, msg.Info.Sender.User, targetID)
+	} else {
+		fmt.Printf("[%s] %s  %s reacted to %s\n", timestamp, emoji, msg.Info.Sender.User, targetID)
+	}
+}
+
 func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *events.Message, logger waLog.Logger) {
 	// Poll votes arrive as PollUpdateMessages — handle and record them separately.
 	if msg.Message.GetPollUpdateMessage() != nil {
 		handlePollVote(client, messageStore, msg, logger)
+		return
+	}
+
+	// Reactions arrive as ReactionMessages — record them separately.
+	if react := msg.Message.GetReactionMessage(); react != nil {
+		handleReaction(messageStore, msg, react, logger)
 		return
 	}
 
@@ -684,6 +847,19 @@ type PollResultsResponse struct {
 	Question string         `json:"question,omitempty"`
 	Tally    map[string]int `json:"tally,omitempty"`
 	Votes    []PollVote     `json:"votes,omitempty"`
+}
+
+// ReactionsRequest represents the request body for the reactions API
+type ReactionsRequest struct {
+	MessageID string `json:"message_id"`
+}
+
+// ReactionsResponse represents the reactions on a message
+type ReactionsResponse struct {
+	Success   bool       `json:"success"`
+	Message   string     `json:"message,omitempty"`
+	MessageID string     `json:"message_id,omitempty"`
+	Reactions []Reaction `json:"reactions"`
 }
 
 // DownloadMediaResponse represents the response for the download media API
@@ -908,18 +1084,22 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		if req.Message == "" && req.MediaPath == "" && len(req.PollOptions) == 0 {
-			http.Error(w, "Message, media path, or poll options are required", http.StatusBadRequest)
+		if req.Message == "" && req.MediaPath == "" && len(req.PollOptions) == 0 && req.ReactTo == "" {
+			http.Error(w, "Message, media path, poll options, or react_to are required", http.StatusBadRequest)
 			return
 		}
 
-		// Send the message (or poll, if poll options were provided)
+		// Dispatch to reaction / poll / message based on which fields are set.
 		var success bool
 		var message string
-		if len(req.PollOptions) > 0 {
+		switch {
+		case req.ReactTo != "":
+			fmt.Println("Received request to react", req.ReactTo, req.Reaction)
+			success, message = sendWhatsAppReaction(client, messageStore, req.Recipient, req.ReactTo, req.Reaction, req.ReactSender, req.ReactFromMe)
+		case len(req.PollOptions) > 0:
 			fmt.Println("Received request to send poll", req.PollName, req.PollOptions)
 			success, message = sendWhatsAppPoll(client, messageStore, req.Recipient, req.PollName, req.PollOptions, req.PollSelectableCount)
-		} else {
+		default:
 			fmt.Println("Received request to send message", req.Message, req.MediaPath)
 			success, message = sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
 		}
@@ -1046,6 +1226,42 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Question: question,
 			Tally:    tally,
 			Votes:    votes,
+		})
+	})
+
+	// Handler for reading reactions on a message
+	http.HandleFunc("/api/reactions", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req ReactionsRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.MessageID == "" {
+			http.Error(w, "message_id is required", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		reactions, err := messageStore.GetReactions(req.MessageID)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(ReactionsResponse{
+				Success: false,
+				Message: fmt.Sprintf("Failed to read reactions: %v", err),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(ReactionsResponse{
+			Success:   true,
+			MessageID: req.MessageID,
+			Reactions: reactions,
 		})
 	})
 
