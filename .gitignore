@@ -1,5 +1,13 @@
 *.db
 claude_desktop_config.json
 whatsapp.log
-# built go binary
+store/
+
+# built go binaries
 whatsapp-bridge/whatsapp-client
+whatsapp-bridge/whatsapp-bridge
+whatsapp-bridge/whatsapp-bridge.*
+
+# python
+.venv/
+__pycache__/

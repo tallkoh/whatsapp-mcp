@@ -132,6 +132,18 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 	return err
 }
 
+// Bump a chat's last_message_time without clobbering its stored name. StoreChat
+// does INSERT OR REPLACE, so calling it with an empty name would wipe the name of
+// an already-known chat; outgoing sends don't know the name, so they use this.
+func (store *MessageStore) TouchChat(jid string, lastMessageTime time.Time) error {
+	_, err := store.db.Exec(
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, '', ?)
+		 ON CONFLICT(jid) DO UPDATE SET last_message_time = excluded.last_message_time`,
+		jid, lastMessageTime,
+	)
+	return err
+}
+
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
@@ -376,6 +388,74 @@ type SendMessageRequest struct {
 	ReactFromMe bool   `json:"react_from_me,omitempty"`
 }
 
+// GroupAddRequest is the request body for /api/group/add.
+type GroupAddRequest struct {
+	Group  string   `json:"group"`  // group JID, e.g. "12036...@g.us"
+	Phones []string `json:"phones"` // phone numbers with country code, no "+"
+}
+
+// GroupAddParticipantResult is the per-phone outcome of an add attempt.
+type GroupAddParticipantResult struct {
+	Phone  string `json:"phone"`
+	JID    string `json:"jid"`
+	Status string `json:"status"`          // "added", "invited", or "failed"
+	Error  int    `json:"error,omitempty"` // whatsmeow error code when not added
+}
+
+// GroupAddResponse is the response body for /api/group/add.
+type GroupAddResponse struct {
+	Success bool                        `json:"success"`
+	Message string                      `json:"message"`
+	Results []GroupAddParticipantResult `json:"results"`
+}
+
+// addGroupParticipants adds the given phone numbers to a WhatsApp group. The
+// linked account must be an admin of the group. WhatsApp privacy settings mean a
+// direct add may instead produce an invite (status "invited") that the person
+// must accept; those come back with a non-zero Error and a populated AddRequest.
+func addGroupParticipants(client *whatsmeow.Client, group string, phones []string) (bool, string, []GroupAddParticipantResult) {
+	if !client.IsConnected() {
+		return false, "Not connected to WhatsApp", nil
+	}
+	groupJID, err := types.ParseJID(group)
+	if err != nil || groupJID.Server != types.GroupServer {
+		return false, "Invalid group JID (must be ...@g.us)", nil
+	}
+
+	var jids []types.JID
+	for _, p := range phones {
+		jids = append(jids, types.JID{User: p, Server: types.DefaultUserServer})
+	}
+
+	participants, err := client.UpdateGroupParticipants(context.Background(), groupJID, jids, whatsmeow.ParticipantChangeAdd)
+	if err != nil {
+		return false, fmt.Sprintf("UpdateGroupParticipants failed: %v", err), nil
+	}
+
+	results := make([]GroupAddParticipantResult, 0, len(participants))
+	for _, part := range participants {
+		status := "added"
+		if part.Error != 0 {
+			if part.AddRequest != nil {
+				status = "invited"
+			} else {
+				status = "failed"
+			}
+		}
+		phone := part.PhoneNumber.User
+		if phone == "" {
+			phone = part.JID.User
+		}
+		results = append(results, GroupAddParticipantResult{
+			Phone:  phone,
+			JID:    part.JID.String(),
+			Status: status,
+			Error:  part.Error,
+		})
+	}
+	return true, fmt.Sprintf("Processed %d participant(s)", len(results)), results
+}
+
 // parseRecipientJID turns a recipient string into a JID. A string containing
 // "@" is treated as a full JID (e.g. a "...@g.us" group); otherwise it's a bare
 // phone number for a personal chat.
@@ -496,7 +576,7 @@ func sendWhatsAppReaction(client *whatsmeow.Client, messageStore *MessageStore, 
 }
 
 // Function to send a WhatsApp message
-func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string) (bool, string) {
+func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, recipient string, message string, mediaPath string) (bool, string) {
 	if !client.IsConnected() {
 		return false, "Not connected to WhatsApp"
 	}
@@ -640,13 +720,32 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	_, err = client.SendMessage(context.Background(), recipientJID, msg)
+	resp, err := client.SendMessage(context.Background(), recipientJID, msg)
 
 	if err != nil {
 		return false, fmt.Sprintf("Error sending message: %v", err)
 	}
 
-	return true, fmt.Sprintf("Message sent to %s", recipient)
+	// Persist our own outgoing message. WhatsApp only echoes back messages sent
+	// from other devices, so without this an API-sent message is invisible in
+	// messages.db and there's no record of what a blast actually delivered.
+	if messageStore != nil {
+		chatJID := recipientJID.String()
+		sender := ""
+		if client.Store.ID != nil {
+			sender = client.Store.ID.ToNonAD().String()
+		}
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength := extractMediaInfo(msg)
+		if err := messageStore.TouchChat(chatJID, resp.Timestamp); err != nil {
+			fmt.Printf("Warning: failed to update chat %s: %v\n", chatJID, err)
+		}
+		if err := messageStore.StoreMessage(resp.ID, chatJID, sender, message, resp.Timestamp, true,
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength); err != nil {
+			fmt.Printf("Warning: failed to store outgoing message %s: %v\n", resp.ID, err)
+		}
+	}
+
+	return true, fmt.Sprintf("Message sent to %s (id %s)", recipient, resp.ID)
 }
 
 // Extract media info from a message
@@ -1101,7 +1200,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			success, message = sendWhatsAppPoll(client, messageStore, req.Recipient, req.PollName, req.PollOptions, req.PollSelectableCount)
 		default:
 			fmt.Println("Received request to send message", req.Message, req.MediaPath)
-			success, message = sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
+			success, message = sendWhatsAppMessage(client, messageStore, req.Recipient, req.Message, req.MediaPath)
 		}
 		fmt.Println("Message sent", success, message)
 		// Set response headers
@@ -1116,6 +1215,42 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 		json.NewEncoder(w).Encode(SendMessageResponse{
 			Success: success,
 			Message: message,
+		})
+	})
+
+	// Handler for adding participants to a group
+	http.HandleFunc("/api/group/add", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		var req GroupAddRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "Invalid request format", http.StatusBadRequest)
+			return
+		}
+		if req.Group == "" {
+			http.Error(w, "group is required", http.StatusBadRequest)
+			return
+		}
+		if len(req.Phones) == 0 {
+			http.Error(w, "phones is required", http.StatusBadRequest)
+			return
+		}
+
+		fmt.Println("Received request to add to group", req.Group, req.Phones)
+		success, message, results := addGroupParticipants(client, req.Group, req.Phones)
+		fmt.Println("Group add", success, message)
+
+		w.Header().Set("Content-Type", "application/json")
+		if !success {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		json.NewEncoder(w).Encode(GroupAddResponse{
+			Success: success,
+			Message: message,
+			Results: results,
 		})
 	})
 
