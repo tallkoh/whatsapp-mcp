@@ -144,6 +144,17 @@ func (store *MessageStore) TouchChat(jid string, lastMessageTime time.Time) erro
 	return err
 }
 
+// LastMessageTime returns the newest message timestamp in the store, used by
+// /api/health to spot a session that is connected but no longer receiving.
+func (store *MessageStore) LastMessageTime() (time.Time, error) {
+	var ts sql.NullTime
+	err := store.db.QueryRow(`SELECT MAX(timestamp) FROM messages`).Scan(&ts)
+	if err != nil || !ts.Valid {
+		return time.Time{}, err
+	}
+	return ts.Time, nil
+}
+
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64) error {
@@ -386,6 +397,17 @@ type SendMessageRequest struct {
 	Reaction    string `json:"reaction,omitempty"`
 	ReactSender string `json:"react_sender,omitempty"`
 	ReactFromMe bool   `json:"react_from_me,omitempty"`
+}
+
+// HealthResponse is the response body for /api/health.
+type HealthResponse struct {
+	Healthy               bool   `json:"healthy"`
+	Connected             bool   `json:"connected"`
+	LoggedIn              bool   `json:"logged_in"`
+	JID                   string `json:"jid,omitempty"`
+	LastMessageAt         string `json:"last_message_at,omitempty"`
+	LastMessageAgeSeconds int64  `json:"last_message_age_seconds"`
+	CheckedAt             string `json:"checked_at"`
 }
 
 // GroupAddRequest is the request body for /api/group/add.
@@ -1398,6 +1420,37 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			MessageID: req.MessageID,
 			Reactions: reactions,
 		})
+	})
+
+	// Handler for health checks. A watchdog polls this: the process being alive
+	// says nothing about the WhatsApp session, which can silently die while the
+	// binary keeps serving. LastMessageAge is the load-bearing field — a session
+	// that has received nothing for hours is usually dead even if Connected is
+	// still true.
+	http.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+		resp := HealthResponse{
+			Connected: client.IsConnected(),
+			LoggedIn:  client.IsLoggedIn(),
+			CheckedAt: time.Now().Format(time.RFC3339),
+		}
+		if client.Store.ID != nil {
+			resp.JID = client.Store.ID.ToNonAD().String()
+		}
+		if last, err := messageStore.LastMessageTime(); err == nil && !last.IsZero() {
+			resp.LastMessageAt = last.Format(time.RFC3339)
+			resp.LastMessageAgeSeconds = int64(time.Since(last).Seconds())
+		} else {
+			// No messages at all: report -1 rather than 0, so a watchdog can tell
+			// "never received anything" apart from "received something just now".
+			resp.LastMessageAgeSeconds = -1
+		}
+		resp.Healthy = resp.Connected && resp.LoggedIn
+
+		w.Header().Set("Content-Type", "application/json")
+		if !resp.Healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		json.NewEncoder(w).Encode(resp)
 	})
 
 	// Start the server
